@@ -1,12 +1,16 @@
+#Requires -Version 5.1
 <#
 .SYNOPSIS
-  Creates backdated commits on a fixed list of days.
+  Backdates commits by moving the system clock to each target day, committing, then restoring it.
+
+.NOTES
+  Run from an elevated PowerShell window. The clock is restored in a finally block.
 
 .EXAMPLE
   .\particular.ps1 -Dates 03-15,07-05 -DryRun
 
 .EXAMPLE
-  .\particular.ps1 -Dates 03-15,07-05 -Year 2025 -Rewind -Push
+  .\particular.ps1 -Dates 03-15,07-05 -Push
 #>
 [CmdletBinding()]
 param(
@@ -18,15 +22,21 @@ param(
     [string]$CommitMessage = "Auto-generated commit",
     [string]$FilePrefix = "auto",
     [string]$OutDir = ".",
-    [string]$AuthorName,
-    [string]$AuthorEmail,
-    [switch]$Rewind,        # reset to the commit before the earliest date first
     [switch]$Push,
-    [switch]$DryRun
+    [switch]$DryRun,
+    [bool]$RestoreClock = $true,
+    [bool]$StopTimeService = $true
 )
 
 $ErrorActionPreference = "Stop"
 if ($MaxCommitsPerDay -lt $MinCommitsPerDay) { $MaxCommitsPerDay = $MinCommitsPerDay }
+
+# ---- admin check ---------------------------------------------------------
+$isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+           ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if (-not $isAdmin -and -not $DryRun) {
+    throw "Changing the system clock needs elevation. Reopen PowerShell as Administrator."
+}
 
 # ---- parse + normalise the target days -----------------------------------
 $targets = foreach ($raw in $Dates) {
@@ -94,6 +104,8 @@ function Get-RandomTimeOn {
     $d
 }
 
+$original = Get-Date
+$timeServiceWasRunning = $false
 Push-Location $RepoPath
 try {
     git rev-parse --git-dir *> $null
@@ -102,67 +114,43 @@ try {
     $dirty = @(git status --porcelain)
     if ($dirty.Count -gt 0) { throw "Working tree is dirty. Commit or stash first." }
 
-    # ---- optional rewind to just before the earliest target ---------------
-    if ($Rewind) {
-        $earliest = $targets[0].ToString('yyyy-MM-dd HH:mm:ss')
-        $sha = @(git rev-list -1 --before="$earliest" HEAD) | Select-Object -First 1
-        if (-not $sha) { throw "No commit before $earliest on HEAD." }
+    Write-Host "Real time is $($original.ToString('yyyy-MM-dd HH:mm:ss'))." -ForegroundColor DarkGray
 
-        $backup = "backup-$(Get-Date -Format 'yyyyMMdd-HHmmss')"
-        Write-Host "Backup branch: $backup" -ForegroundColor DarkGray
-        if (-not $DryRun) { git branch $backup HEAD }
-
-        Write-Host "Rewinding HEAD to $sha" -ForegroundColor Yellow
-        if (-not $DryRun) {
-            git reset --hard $sha
-            if ($LASTEXITCODE -ne 0) { throw "git reset failed." }
+    if ($StopTimeService -and -not $DryRun) {
+        $svc = Get-Service w32time -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -eq 'Running') {
+            $timeServiceWasRunning = $true
+            Write-Host "Stopping w32time so it can't resync mid-run." -ForegroundColor DarkGray
+            Stop-Service w32time -Force -ErrorAction SilentlyContinue
         }
     }
 
-    # ---- write the commits ------------------------------------------------
     $total = 0
     foreach ($day in $targets) {
         $count = Get-Random -Minimum $MinCommitsPerDay -Maximum ($MaxCommitsPerDay + 1)
         $stamps = @(1..$count | ForEach-Object { Get-RandomTimeOn $day } | Sort-Object)
 
         foreach ($stamp in $stamps) {
-            $iso  = $stamp.ToString("yyyy-MM-ddTHH:mm:sszzz")
             $name = "{0}-{1}-{2}.txt" -f $FilePrefix, $stamp.ToString("yyyyMMdd-HHmmss"), (Get-Random -Maximum 9999)
             $path = Join-Path $OutDir $name
 
-            Write-Host ("{0}  {1}" -f $iso, $name) -ForegroundColor Cyan
+            Write-Host ("Clock -> {0}   {1}" -f $stamp.ToString('yyyy-MM-dd HH:mm:ss'), $name) -ForegroundColor Cyan
             if ($DryRun) { $total++; continue }
+
+            Set-Date -Date $stamp -DisplayHint DateTime | Out-Null
+
+            $check = Get-Date
+            if ([math]::Abs(($check - $stamp).TotalMinutes) -gt 2) {
+                throw "Clock did not take the new value (wanted $stamp, got $check)."
+            }
 
             New-RandomContent -Stamp $stamp | Set-Content -Path $path -Encoding utf8
             git add -- $path
             if ($LASTEXITCODE -ne 0) { throw "git add failed for $path" }
 
-            $saved = @{
-                GIT_AUTHOR_DATE     = $env:GIT_AUTHOR_DATE
-                GIT_COMMITTER_DATE  = $env:GIT_COMMITTER_DATE
-                GIT_AUTHOR_NAME     = $env:GIT_AUTHOR_NAME
-                GIT_AUTHOR_EMAIL    = $env:GIT_AUTHOR_EMAIL
-                GIT_COMMITTER_NAME  = $env:GIT_COMMITTER_NAME
-                GIT_COMMITTER_EMAIL = $env:GIT_COMMITTER_EMAIL
-            }
-            try {
-                $env:GIT_AUTHOR_DATE    = $iso
-                $env:GIT_COMMITTER_DATE = $iso
-                if ($AuthorName)  { $env:GIT_AUTHOR_NAME = $AuthorName; $env:GIT_COMMITTER_NAME = $AuthorName }
-                if ($AuthorEmail) { $env:GIT_AUTHOR_EMAIL = $AuthorEmail; $env:GIT_COMMITTER_EMAIL = $AuthorEmail }
+            git -c commit.gpgsign=false commit --no-verify -m "$CommitMessage - $($stamp.ToString('yyyy-MM-dd HH:mm:ss'))"
+            if ($LASTEXITCODE -ne 0) { throw "git commit failed for $stamp" }
 
-                git -c commit.gpgsign=false commit --no-verify -m "$CommitMessage - $($stamp.ToString('yyyy-MM-dd HH:mm:ss'))"
-                if ($LASTEXITCODE -ne 0) { throw "git commit failed for $stamp" }
-            }
-            finally {
-                foreach ($k in $saved.Keys) {
-                    if ($null -eq $saved[$k]) {
-                        Remove-Item -Path "env:$k" -ErrorAction SilentlyContinue
-                    } else {
-                        Set-Item -Path "env:$k" -Value $saved[$k]
-                    }
-                }
-            }
             $total++
         }
     }
@@ -171,14 +159,24 @@ try {
 
     if ($Push -and -not $DryRun) {
         git push
-        if ($LASTEXITCODE -ne 0) { Write-Warning "Push failed. After a rewind you may need: git push --force-with-lease" }
-    }
-
-    if (-not $DryRun) {
-        Write-Host "`nVerify with:" -ForegroundColor DarkGray
-        Write-Host "  git log --date=iso --format='%ad | %cd | %s'" -ForegroundColor DarkGray
+        if ($LASTEXITCODE -ne 0) { Write-Warning "Push failed." }
     }
 }
 finally {
+    if ($RestoreClock -and -not $DryRun) {
+        Write-Host "`nRestoring clock to $($original.ToString('yyyy-MM-dd HH:mm:ss'))..." -ForegroundColor Yellow
+        Set-Date -Date $original | Out-Null
+
+        if ($timeServiceWasRunning) {
+            Start-Service w32time -ErrorAction SilentlyContinue
+        }
+        w32tm /resync *> $null
+
+        $now = Get-Date
+        Write-Host "Clock is now $($now.ToString('yyyy-MM-dd HH:mm:ss'))." -ForegroundColor Yellow
+        if ([math]::Abs(($now - $original).TotalMinutes) -gt 5) {
+            Write-Warning "Clock may still be off. Check with: w32tm /resync"
+        }
+    }
     Pop-Location
-}cd
+}
